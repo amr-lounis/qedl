@@ -360,9 +360,11 @@ class App(tk.Tk):
             for name, lun, first, count in sel:
                 path = os.path.join(folder, name + ".img")
                 print(f"Reading {name} -> {path}")
-                with open(path, "wb") as f:
-                    self.fh.read(lun, first, count, f, progress=True)
-                print(f"{name} saved.")
+                if self.fh.read_file(lun, first, count, path, progress=True):
+                    print(f"{name} saved.")
+                else:
+                    print(f"{name} refused by phone. {self.fh.log}")
+            qedl.flash_xml(self.fh, folder)
             print("Done.")
         self.run(f"Read {len(sel)} partition(s)", job)
 

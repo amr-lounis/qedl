@@ -2,7 +2,7 @@
 
   python qedl.py gpt                          list partitions
   python qedl.py read <partition> [file]      read one partition
-  python qedl.py readall [dir]                read all partitions (skips userdata)
+  python qedl.py readall [dir]                read all partitions (skips userdata) + rawprogram/patch XML
   python qedl.py readsec <lun> <start> <count> <file>   read raw sectors (e.g. GPT: 0 0 6)
   python qedl.py write <partition> <file>     write + verify a partition (asks YES)
   python qedl.py restore [dir]                write back every <name>.img from readall (asks YES)
@@ -11,7 +11,7 @@
 Options: --port COM4  --loader file.bin  --memory auto|ufs|emmc  --skip userdata,system_a
 Partitions with the same name on several LUNs are called <name>_lun<N>.
 """
-import argparse, glob, io, os, re, struct, sys, time
+import argparse, glob, html, io, os, re, struct, sys, time
 import serial, serial.tools.list_ports
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -203,6 +203,7 @@ class Compare:
 class Firehose:
     def __init__(self, p, memory):
         self.p, self.payload, self.log = p, 1048576, ""
+        self.found, self.gpt = [], {}                          # filled by partitions()
         first_ok, rsp = None, ""
         for mem in (["ufs", "emmc"] if memory == "auto" else [memory]):
             rsp = self.configure(mem)
@@ -275,6 +276,14 @@ class Firehose:
         self.p.read_xml()                             # final ACK
         return True
 
+    def read_file(self, lun, start, count, path, progress=False):
+        """Read sectors into a file. A failed read leaves no (partial) file behind."""
+        with open(path, "wb") as f:
+            ok = self.read(lun, start, count, f, progress)
+        if not ok:
+            os.remove(path)
+        return ok
+
     def write(self, lun, start, count, path):
         size = os.path.getsize(path)
         sectors = (size + self.sector - 1) // self.sector
@@ -321,16 +330,20 @@ class Firehose:
 
     def partitions(self):
         """[(name, lun, first_sector, sector_count)] from the GPT of every LUN."""
-        parts = []
+        parts, self.gpt = [], {}
         for lun in range(self.lun_count()):
             hdr = self.read_bytes(lun, 1, 1)
             if hdr is None and lun > 0:
                 break                                          # LUN does not exist (LUNs have no gaps)
             if not hdr or hdr[:8] != b"EFI PART":
                 continue
+            hsize = struct.unpack("<I", hdr[12:16])[0]
+            alt, _, last_usable = struct.unpack("<QQQ", hdr[32:56])
             lba, num, size = struct.unpack("<QII", hdr[72:88])
             if size < 128 or not 0 < num * size <= 1 << 22:
                 continue                                       # corrupt header
+            gpt = self.gpt[lun] = {"lba": lba, "num": num, "size": size, "alt": alt,
+                                   "last": last_usable, "hsize": hsize, "grow": None}
             tbl = self.read_bytes(lun, lba, (num * size + self.sector - 1) // self.sector) or b""
             for i in range(num):
                 e = tbl[i * size:i * size + 128]
@@ -340,8 +353,11 @@ class Firehose:
                 name = e[56:128].decode("utf-16le", "replace").split("\0")[0].strip()
                 if last >= first:
                     parts.append((name, lun, first, last - first + 1))
+                    if last == last_usable:
+                        gpt["grow"] = (i, name)                # last partition fills the disk
         if not parts:
             print("No partition table found." + (" Phone said: " + self.log if self.log else ""))
+        self.found = parts
         return parts
 
 
@@ -359,6 +375,65 @@ def keyed(parts):
         used.add(key)
         out.append((key, lun, first, count))
     return out
+
+
+def flash_xml(fh, outdir):
+    """QFIL flash files for a dump folder, one set per LUN: rawprogram<N>.xml, patch<N>.xml,
+    gpt_main<N>.bin, gpt_backup<N>.bin. Partitions without a .img in the folder get filename=""."""
+    S, saved = fh.sector, []
+    clean = lambda s: html.escape("".join(c for c in s if c >= " "))
+    prog = lambda lun, label, fname, start, count, byte: (
+        f'  <program SECTOR_SIZE_IN_BYTES="{S}" file_sector_offset="0" filename="{fname}" label="{label}" '
+        f'num_partition_sectors="{count}" partofsingleimage="false" physical_partition_number="{lun}" '
+        f'readbackverify="false" size_in_KB="{count * S / 1024:.1f}" sparse="false" '
+        f'start_byte_hex="{byte}" start_sector="{start}"/>')
+    rows = {lun: [] for lun in fh.gpt}
+    for (name, lun, first, count), (key, *_) in zip(fh.found, keyed(fh.found)):
+        img = key + ".img" if os.path.isfile(os.path.join(outdir, key + ".img")) else ""
+        rows[lun].append(prog(lun, clean(name), img, first, count, hex(first * S)))
+
+    for lun, g in fh.gpt.items():
+        E, alt, lu = (g["num"] * g["size"] + S - 1) // S, g["alt"], g["last"]   # E = partition array sectors
+        if alt <= lu:
+            print(f"LUN {lun}: backup GPT location is invalid, no flash XML.")
+            continue
+        n = lambda v: f"NUM_DISK_SECTORS-{alt + 1 - v}."                       # backup header = last sector
+        fm, fb = f"gpt_main{lun}.bin", f"gpt_backup{lun}.bin"
+        fm = fm if fh.read_file(lun, 0, g["lba"] + E, os.path.join(outdir, fm)) else ""
+        fb = fb if fh.read_file(lun, alt - E, E + 1, os.path.join(outdir, fb)) else ""
+        rows[lun] += [prog(lun, "PrimaryGPT", fm, 0, g["lba"] + E, "0x0"),
+                      prog(lun, "BackupGPT", fb, n(alt - E), E + 1, f"({S}*NUM_DISK_SECTORS)-{(E + 1) * S}.")]
+
+        hdr, bhdr, barr, last, arr = "1", n(alt), n(alt - E), n(lu), g["num"] * g["size"]
+        p = []
+        if g["grow"]:                                  # last partition follows the disk size
+            i, name = g["grow"]
+            off, what = i * g["size"], f"Update last partition {i} '{clean(name)}' with actual size in"
+            p += [(g["lba"] + off // S, off % S + 40, 8, last, what + " Primary Header."),
+                  (n(alt - E + off // S), off % S + 40, 8, last, what + " Backup Header.")]
+        p += [(hdr, 48, 8, last, "Update Primary Header with LastUseableLBA."),
+              (bhdr, 48, 8, last, "Update Backup Header with LastUseableLBA."),
+              (hdr, 32, 8, bhdr, "Update Primary Header with BackupGPT Header Location."),
+              (bhdr, 24, 8, bhdr, "Update Backup Header with CurrentLBA."),
+              (bhdr, 72, 8, barr, "Update Backup Header with Partition Array Location."),
+              (hdr, 88, 4, f"CRC32({g['lba']},{arr})", "Update Primary Header with CRC of Partition Array."),
+              (bhdr, 88, 4, f"CRC32({barr},{arr})", "Update Backup Header with CRC of Partition Array."),
+              (hdr, 16, 4, "0", "Zero Out Header CRC in Primary Header."),
+              (hdr, 16, 4, f"CRC32(1,{g['hsize']})", "Update Primary Header with CRC of Primary Header."),
+              (bhdr, 16, 4, "0", "Zero Out Header CRC in Backup Header."),
+              (bhdr, 16, 4, f"CRC32({bhdr},{g['hsize']})", "Update Backup Header with CRC of Backup Header.")]
+        patches = [f'  <patch SECTOR_SIZE_IN_BYTES="{S}" byte_offset="{o}" filename="DISK" '
+                   f'physical_partition_number="{lun}" size_in_bytes="{b}" start_sector="{s}" '
+                   f'value="{v}" what="{w}"/>' for s, o, b, v, w in p]
+
+        for fname, root, lines in ((f"rawprogram{lun}.xml", "data", rows[lun]),
+                                   (f"patch{lun}.xml", "patches", patches)):
+            with open(os.path.join(outdir, fname), "w", encoding="utf-8") as f:
+                f.write(f'<?xml version="1.0" ?>\n<{root}>\n  <!--Generated by qedl from the phone GPT-->\n'
+                        + "\n".join(lines) + f"\n</{root}>\n")
+            saved.append(fname)
+    if saved:
+        print("Flash files (QFIL):", ", ".join(saved))
 
 
 def main():
@@ -447,11 +522,12 @@ def main():
         if name in wanted:
             path = wanted.pop(name)
             print(f"{name} (LUN {lun}, {count * fh.sector // 1024} KiB) -> {path}")
-            with open(path, "wb") as f:
-                ok = fh.read(lun, first, count, f, progress=True)
+            ok = fh.read_file(lun, first, count, path, progress=True)
             print() if ok else print("  refused by phone. " + fh.log)
     for missing in wanted:
         print("Partition not found:", missing)
+    if a.cmd == "readall":
+        flash_xml(fh, outdir)
 
 
 if __name__ == "__main__":

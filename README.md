@@ -38,7 +38,7 @@ Critical partitions (IMEI, boot chain) are shown in orange. Write and erase ask 
 ```
 python qedl.py gpt                                  list partitions
 python qedl.py read <partition> [file]              read one partition
-python qedl.py readall [dir]                        read all partitions (skips userdata)
+python qedl.py readall [dir]                        read all partitions (skips userdata) + flash XML
 python qedl.py readsec <lun> <start> <count> <file> read raw sectors (e.g. GPT: 0 0 6)
 python qedl.py write <partition> <file>             write and verify a partition
 python qedl.py restore [dir]                        write back every <name>.img from readall
@@ -63,6 +63,20 @@ python qedl.py read persist persist.img
 python qedl.py write boot_a boot_a.img
 python qedl.py restore backup --skip userdata,system_a,system_b
 ```
+
+## Flash files (QFIL format)
+
+`readall` (and **Read selected** in the GUI) also writes, for every LUN that has a GPT:
+
+| File | Content |
+|---|---|
+| `rawprogram<N>.xml` | One `<program>` per partition, plus `PrimaryGPT` and `BackupGPT` |
+| `patch<N>.xml` | GPT patches (`NUM_DISK_SECTORS`, `CRC32`) so the backup also fits a disk of another size |
+| `gpt_main<N>.bin` | Primary GPT (sectors 0 .. end of partition array) |
+| `gpt_backup<N>.bin` | Backup GPT (last sectors of the LUN) |
+
+The files are made from the phone's own GPT, so they work with QFIL, `fh_loader`, edl-ng or bkerler/edl.
+Partitions that were skipped or not read (e.g. `userdata`) are listed with `filename=""`, so flash tools leave them alone.
 
 ## Compatibility
 
