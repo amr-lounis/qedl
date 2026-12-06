@@ -64,6 +64,14 @@ python qedl.py write boot_a boot_a.img
 python qedl.py restore backup --skip userdata,system_a,system_b
 ```
 
+## Compatibility
+
+- Sahara v2 and v3, UFS and eMMC (`--memory auto` tries UFS, then eMMC, and checks that a GPT is readable).
+- Loader is matched by exact HWID + PK hash, then by chip ID + PK hash (generic `xxxxxxxx00000000` loaders).
+- Partitions with the same name on several LUNs are called `<name>_lun<N>`; unnamed ones `part<N>`.
+- Phones that need vendor authentication (Xiaomi, OPPO, Vivo account auth...) only work with a loader
+  that does not require it. qedl tells you when the phone asks for authentication.
+
 ## Safety
 
 - `write`, `restore` and `erase` check all files and partitions first, then ask you to type `YES`.

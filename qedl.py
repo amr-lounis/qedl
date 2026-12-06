@@ -8,7 +8,8 @@
   python qedl.py restore [dir]                write back every <name>.img from readall (asks YES)
   python qedl.py erase <partition>            erase a partition (asks YES)
   python qedl.py reset [--mode off|edl]       reboot / power off / reboot to EDL
-Options: --port COM4  --loader file.bin  --memory ufs|emmc  --skip userdata,system_a
+Options: --port COM4  --loader file.bin  --memory auto|ufs|emmc  --skip userdata,system_a
+Partitions with the same name on several LUNs are called <name>_lun<N>.
 """
 import argparse, glob, io, os, re, struct, sys, time
 import serial, serial.tools.list_ports
@@ -64,78 +65,127 @@ def sahara_pkt(p, timeout=3.0):
     if len(hdr) < 8:
         return None, b""
     cmd, ln = struct.unpack("<II", hdr)
-    return cmd, hdr + p.read(ln - 8)
+    return cmd, hdr + p.read(max(ln - 8, 0))
 
 
-def hello_rsp(p, mode):
-    p.write(struct.pack("<12I", 2, 0x30, 2, 1, 0, mode, 1, 2, 3, 4, 5, 6))
+def is_hello(pkt):
+    return len(pkt) >= 0x30 and pkt[:8] == struct.pack("<II", 1, 0x30)
+
+
+def hello_rsp(p, hello, mode):
+    version = max(2, struct.unpack("<I", hello[8:12])[0])      # answer with the phone's version
+    p.write(struct.pack("<12I", 2, 0x30, version, 1, 0, mode, 1, 2, 3, 4, 5, 6))
 
 
 def execute(p, cmd):
+    """Sahara command-mode request. Returns the data, or None if the phone refuses."""
     p.write(struct.pack("<3I", 0x0D, 0x0C, cmd))
-    _, rsp = sahara_pkt(p)
-    size = struct.unpack("<I", rsp[12:16])[0]
+    rcmd, rsp = sahara_pkt(p)
+    if rcmd != 0x0E or len(rsp) < 16:
+        return None
     p.write(struct.pack("<3I", 0x0F, 0x0C, cmd))
-    return p.read(size)
+    return p.read(struct.unpack("<I", rsp[12:16])[0])
+
+
+def device_info(p, hello):
+    """Serial, HWID and PK hash (Sahara v2 and v3). Returns (info, new_hello) or (None, None)."""
+    hello_rsp(p, hello, 3)                                     # command mode
+    if sahara_pkt(p)[0] != 0x0B:                               # CMD_READY
+        return None, None
+    v3 = struct.unpack("<I", hello[8:12])[0] >= 3
+    serial_no, pk = execute(p, 0x01), execute(p, 0x03) or b""
+    pk = pk[:32] if pk[32:64] == pk[:32] else pk[:48]          # SHA256 is repeated, SHA384 is not
+    if v3:                                                     # chip id v3: msm@36 oem@40 model@42
+        cid = execute(p, 0x0A) or b""
+        msm, oem, model = struct.unpack("<IHH", cid[36:44]) if len(cid) >= 44 else (0, 0, 0)
+        hwid = f"{msm:08x}{oem:04x}{model:04x}"
+    else:
+        raw = execute(p, 0x02) or bytes(8)
+        hwid = f"{struct.unpack('<Q', raw[:8])[0]:016x}"
+    info = {"serial": f"{struct.unpack('<I', serial_no[:4])[0]:08x}" if serial_no else "?",
+            "hwid": hwid, "pkhash": pk.hex()}
+    p.write(struct.pack("<3I", 0x0C, 0x0C, 0))                # back to image transfer mode
+    cmd, new_hello = sahara_pkt(p)
+    return (info, new_hello) if cmd == 0x01 else (None, None)
 
 
 def find_loader(hwid, pkhash):
-    for f in glob.glob(os.path.join(HERE, "Loaders", "**", "*"), recursive=True):
-        name = os.path.basename(f).lower()
-        if name.startswith(hwid) and pkhash[:16] in name:
-            return f
-    sys.exit(f"No loader for HWID {hwid} PK_HASH {pkhash[:16]} in Loaders folder, use --loader")
+    """Exact HWID + PK hash first, then chip id (first 8 hex digits) + PK hash."""
+    files = [f for f in glob.glob(os.path.join(HERE, "Loaders", "**", "*"), recursive=True)
+             if os.path.isfile(f)]
+    pk = pkhash[:16]
+    for match in (lambda n: n.startswith(hwid), lambda n: n.startswith(hwid[:8])):
+        for f in files:
+            name = os.path.basename(f).lower()
+            if pk and match(name) and pk in name:
+                return f
+    sys.exit(f"No loader for HWID {hwid} PK_HASH {pk} in Loaders folder. Choose one with --loader.")
 
 
-def sahara_upload(p, loader):
-    hello_rsp(p, 3)                                   # command mode: read device info
-    sahara_pkt(p)                                     # CMD_READY
-    serial_no = struct.unpack("<I", execute(p, 0x01)[:4])[0]
-    hwid = struct.unpack("<Q", execute(p, 0x02)[:8])[0]
-    pkhash = execute(p, 0x03)[:32].hex()
-    print(f"Serial 0x{serial_no:08x}  HWID 0x{hwid:016x}  PK_HASH {pkhash}")
-    loader = loader or find_loader(f"{hwid:016x}", pkhash)
+def reset_sahara(p):
+    p.drain()
+    p.write(struct.pack("<II", 0x13, 8))                       # phone restarts Sahara, sends HELLO
+    cmd, hello = sahara_pkt(p)
+    return hello if cmd == 0x01 else None
+
+
+def sahara_upload(p, hello, loader):
+    if struct.unpack("<I", hello[20:24])[0] == 2:
+        sys.exit("Phone is in crash-dump (memory debug) mode, not EDL. Reboot it into EDL.")
+    info, new_hello = device_info(p, hello)
+    if info:
+        print(f"Serial 0x{info['serial']}  HWID 0x{info['hwid']}  PK_HASH {info['pkhash']}")
+        hello = new_hello
+        loader = loader or find_loader(info["hwid"], info["pkhash"])
+    else:
+        print("Phone did not report its HWID (command mode not supported).")
+        hello = reset_sahara(p)
+        if not hello:
+            sys.exit("Phone not responding. Re-enter EDL (hold Vol+ and Vol-, plug USB).")
+        if not loader:
+            sys.exit("Choose the loader manually (--loader / Loader button).")
     print("Loader:", os.path.basename(loader))
     data = open(loader, "rb").read()
 
-    p.write(struct.pack("<3I", 0x0C, 0x0C, 0))        # switch to image transfer mode
-    sahara_pkt(p)                                     # new HELLO
-    hello_rsp(p, 0)
+    hello_rsp(p, hello, 0)
     while True:
         cmd, pkt = sahara_pkt(p, 10)
-        if cmd == 0x03:                               # READ_DATA 32-bit
+        if cmd == 0x03:                                        # READ_DATA 32-bit
             _, _, _, off, ln = struct.unpack("<5I", pkt[:20])
-        elif cmd == 0x12:                             # READ_DATA 64-bit
+        elif cmd == 0x12:                                      # READ_DATA 64-bit
             _, _, _, off, ln = struct.unpack("<IIQQQ", pkt[:32])
-        elif cmd == 0x04:                             # END_TRANSFER
+        elif cmd == 0x04:                                      # END_TRANSFER
             status = struct.unpack("<I", pkt[12:16])[0]
             if status:
-                sys.exit(f"Loader rejected, Sahara status 0x{status:x}")
-            p.write(struct.pack("<2I", 0x05, 8))      # DONE
+                sys.exit(f"Loader rejected by phone (Sahara status 0x{status:x}). "
+                         "Wrong loader for this phone, or the phone needs a signed/authorized loader.")
+            p.write(struct.pack("<2I", 0x05, 8))               # DONE
             sahara_pkt(p)
             print("Loader uploaded.")
             time.sleep(0.5)
             return
+        elif cmd is None:
+            sys.exit("Phone stopped answering during loader upload. Re-enter EDL and try again.")
         else:
-            sys.exit(f"Unexpected Sahara packet {cmd}")
-        p.write(data[off:off + ln].ljust(ln, b"\xff"))  # whole chunk in ONE write
+            sys.exit(f"Unexpected Sahara packet 0x{cmd:x}")
+        p.write(data[off:off + ln].ljust(ln, b"\xff"))          # whole chunk in ONE write
 
 
 def connect(port, loader):
     """Bring the phone to Firehose mode, whatever state it is in."""
     p = Port(port)
-    if p.drain()[:8] == struct.pack("<II", 1, 0x30):  # fresh Sahara HELLO
-        sahara_upload(p, loader)
+    first = p.drain()
+    if is_hello(first):                                        # fresh Sahara HELLO
+        sahara_upload(p, first[:0x30], loader)
         return p
     p.write(b'<?xml version="1.0" ?><data><nop /></data>')
-    if "<?xml" in p.read_xml(1.0):                    # already in Firehose
+    if "<?xml" in p.read_xml(1.0):                             # already in Firehose
         p.drain()
         return p
-    p.drain()
-    p.write(struct.pack("<II", 0x13, 8))              # Sahara reset -> phone resends HELLO
-    if sahara_pkt(p)[0] != 0x01:
+    hello = reset_sahara(p)
+    if not hello:
         sys.exit("Phone not responding. Re-enter EDL (hold Vol+ and Vol-, plug USB).")
-    sahara_upload(p, loader)
+    sahara_upload(p, hello, loader)
     return p
 
 
@@ -152,33 +202,59 @@ class Compare:
 
 class Firehose:
     def __init__(self, p, memory):
-        self.p = p
-        for memory in (["ufs", "emmc"] if memory == "auto" else [memory]):
-            rsp = self.xml(f'<configure MemoryName="{memory}" Verbose="0" AlwaysValidate="0" '
-                           'MaxDigestTableSizeInBytes="2048" MaxPayloadSizeToTargetInBytes="1048576" '
-                           'ZLPAwareHost="1" SkipStorageInit="0" SkipWrite="0"/>')
-            if 'value="ACK"' in rsp:
-                break
+        self.p, self.payload, self.log = p, 1048576, ""
+        first_ok, rsp = None, ""
+        for mem in (["ufs", "emmc"] if memory == "auto" else [memory]):
+            rsp = self.configure(mem)
+            if 'value="ACK"' not in rsp:
+                continue
+            first_ok = first_ok or mem
+            if memory != "auto" or (self.read_bytes(0, 1, 1) or b"")[:8] == b"EFI PART":
+                break                                          # storage really works
         else:
-            sys.exit("Firehose configure failed:\n" + rsp)
-        self.memory = memory
-        self.sector = 4096 if memory == "ufs" else 512
-        print("Storage:", memory.upper())
-        m = re.search(r'MaxPayloadSizeToTargetInBytes="(\d+)"', rsp)
-        self.payload = int(m.group(1)) if m else 1048576
+            if not first_ok:
+                self.fail("Firehose configure failed.")
+            if self.memory != first_ok:
+                self.configure(first_ok)
+        print("Storage:", self.memory.upper())
+
+    def configure(self, mem):
+        self.memory, self.sector = mem, (4096 if mem == "ufs" else 512)
+        body = lambda: (f'<configure MemoryName="{mem}" Verbose="0" AlwaysValidate="0" '
+                        f'MaxDigestTableSizeInBytes="2048" MaxPayloadSizeToTargetInBytes="{self.payload}" '
+                        'ZLPAwareHost="1" SkipStorageInit="0" SkipWrite="0"/>')
+        rsp = self.xml(body())
+        m = re.search(r'MaxPayloadSizeToTargetInBytes(?:Supported)?="(\d+)"', rsp)
+        if 'value="ACK"' not in rsp and m and int(m.group(1)) != self.payload:
+            self.payload = int(m.group(1))                     # phone wants another payload size
+            rsp = self.xml(body())
+            m = re.search(r'MaxPayloadSizeToTargetInBytes="(\d+)"', rsp)
+        if 'value="ACK"' in rsp and m:
+            self.payload = int(m.group(1))
+        return rsp
+
+    def fail(self, msg):
+        if re.search(r"auth|sig tag|signature|not allowed|unauthori", self.log, re.I):
+            msg += ("\nThis phone/loader requires vendor authentication (e.g. Xiaomi, OPPO, Vivo account auth)."
+                    "\nUse a loader that does not need it.")
+        sys.exit(msg + ("\nPhone said: " + self.log if self.log else ""))
 
     def xml(self, body):
         self.p.write(f'<?xml version="1.0" ?><data>{body}</data>'.encode())
         return self.response()
 
     def response(self):
-        for _ in range(500):                          # skip <log> documents
+        logs = []
+        for _ in range(500):                                   # collect <log> documents
             doc = self.p.read_xml()
             if not doc:
                 break
+            logs += re.findall(r'<log value="([^"]*)"', doc)
             if "<response" in doc:
+                self.log = " | ".join(logs[-5:])
                 return doc
-        sys.exit("No Firehose response")
+        self.log = " | ".join(logs[-5:])
+        self.fail("No answer from Firehose loader (phone disconnected or loader crashed).")
 
     def read(self, lun, start, count, out, progress=False):
         rsp = self.xml(f'<read SECTOR_SIZE_IN_BYTES="{self.sector}" num_partition_sectors="{count}" '
@@ -188,8 +264,10 @@ class Firehose:
         total = left = count * self.sector
         while left:
             chunk = self.p.read(min(left, 1 << 20), 10)
-            if not chunk:
-                sys.exit("Read timeout")
+            if not chunk:                                      # phone sent less than requested
+                self.p.drain()
+                self.log = "Read timeout: phone sent less data than requested."
+                return False
             out.write(chunk)
             left -= len(chunk)
             if progress:
@@ -205,7 +283,7 @@ class Firehose:
         rsp = self.xml(f'<program SECTOR_SIZE_IN_BYTES="{self.sector}" num_partition_sectors="{sectors}" '
                        f'physical_partition_number="{lun}" start_sector="{start}" filename="{os.path.basename(path)}"/>')
         if 'value="ACK"' not in rsp:
-            sys.exit("Write refused by phone:\n" + rsp)
+            self.fail("Write refused by phone.")
         total = left = sectors * self.sector
         with open(path, "rb") as f:
             while left:
@@ -216,11 +294,11 @@ class Firehose:
         print()
         rsp = self.response()
         if 'value="ACK"' not in rsp:
-            sys.exit("Write failed:\n" + rsp)
+            self.fail("Write failed.")
         with open(path, "rb") as f:                   # verify: read back and compare
             cmp = Compare(f)
-            self.read(lun, start, sectors, cmp)
-        if not cmp.ok:
+            read_ok = self.read(lun, start, sectors, cmp)
+        if not read_ok or not cmp.ok:
             sys.exit("VERIFY FAILED: data on phone differs from " + path)
         print("  verified OK")
 
@@ -228,28 +306,59 @@ class Firehose:
         rsp = self.xml(f'<erase SECTOR_SIZE_IN_BYTES="{self.sector}" num_partition_sectors="{count}" '
                        f'physical_partition_number="{lun}" start_sector="{start}"/>')
         if 'value="ACK"' not in rsp:
-            sys.exit("Erase failed:\n" + rsp)
+            self.fail("Erase failed.")
 
     def read_bytes(self, lun, start, count):
         buf = io.BytesIO()
         return buf.getvalue() if self.read(lun, start, count, buf) else None
 
+    def lun_count(self):
+        if self.memory != "ufs":
+            return 1
+        rsp = self.xml('<getstorageinfo physical_partition_number="0"/>')
+        m = re.search(r'num_physical\W*(\d+)', self.log + rsp)
+        return int(m.group(1)) if m and 0 < int(m.group(1)) <= 8 else 8
+
     def partitions(self):
+        """[(name, lun, first_sector, sector_count)] from the GPT of every LUN."""
         parts = []
-        for lun in range(6 if self.memory == "ufs" else 1):
+        for lun in range(self.lun_count()):
             hdr = self.read_bytes(lun, 1, 1)
+            if hdr is None and lun > 0:
+                break                                          # LUN does not exist (LUNs have no gaps)
             if not hdr or hdr[:8] != b"EFI PART":
                 continue
             lba, num, size = struct.unpack("<QII", hdr[72:88])
+            if size < 128 or not 0 < num * size <= 1 << 22:
+                continue                                       # corrupt header
             tbl = self.read_bytes(lun, lba, (num * size + self.sector - 1) // self.sector) or b""
             for i in range(num):
                 e = tbl[i * size:i * size + 128]
                 if len(e) < 128 or e[:16] == bytes(16):
                     continue
                 first, last = struct.unpack("<QQ", e[32:48])
-                name = e[56:128].decode("utf-16le").rstrip("\0")
-                parts.append((name, lun, first, last - first + 1))
+                name = e[56:128].decode("utf-16le", "replace").split("\0")[0].strip()
+                if last >= first:
+                    parts.append((name, lun, first, last - first + 1))
+        if not parts:
+            print("No partition table found." + (" Phone said: " + self.log if self.log else ""))
         return parts
+
+
+def keyed(parts):
+    """Give every partition a unique, file-safe name: duplicates get _lunN, empty names get partN."""
+    names = [n for n, *_ in parts]
+    out, used = [], set()
+    for i, (name, lun, first, count) in enumerate(parts):
+        key = re.sub(r"[^\w.-]", "_", name) or f"part{i}"
+        if name and names.count(name) > 1:
+            key += f"_lun{lun}"
+        base, n = key, 2
+        while key in used:
+            key, n = f"{base}_{n}", n + 1
+        used.add(key)
+        out.append((key, lun, first, count))
+    return out
 
 
 def main():
@@ -274,7 +383,7 @@ def main():
         try:
             rsp = fh.xml(f'<power value="{a.mode}"/>')
             if 'value="ACK"' not in rsp:
-                sys.exit(f"Phone refused power mode '{a.mode}':\n" + rsp)
+                sys.exit(f"Phone refused power mode '{a.mode}'. {fh.log}")
         except serial.SerialException:
             pass                                      # phone rebooted and the COM port vanished
         return print(f"Power '{a.mode}' sent.")
@@ -285,9 +394,9 @@ def main():
         lun, start, count = map(int, a.args[:3])
         with open(a.args[3], "wb") as f:
             ok = fh.read(lun, start, count, f, progress=True)
-        return print(f"{CR}  saved {a.args[3]}" if ok else "Read refused by phone.")
+        return print(f"{CR}  saved {a.args[3]}" if ok else "Read refused by phone. " + fh.log)
 
-    parts = fh.partitions()
+    parts = keyed(fh.partitions())                    # unique names (duplicates get _lunN)
     table = {name: (lun, first, count) for name, lun, first, count in parts}
     if a.cmd == "gpt":
         for name, lun, first, count in parts:
@@ -305,6 +414,8 @@ def main():
             jobs = {a.args[0]: None}
         else:
             folder = a.args[0] if a.args else "dump"
+            if not os.path.isdir(folder):
+                sys.exit("Folder not found: " + folder)
             skip = set(a.skip.split(","))
             jobs = {f[:-4]: os.path.join(folder, f) for f in sorted(os.listdir(folder))
                     if f.endswith(".img") and f[:-4] not in skip}
@@ -337,11 +448,16 @@ def main():
             path = wanted.pop(name)
             print(f"{name} (LUN {lun}, {count * fh.sector // 1024} KiB) -> {path}")
             with open(path, "wb") as f:
-                fh.read(lun, first, count, f, progress=True)
-            print()
+                ok = fh.read(lun, first, count, f, progress=True)
+            print() if ok else print("  refused by phone. " + fh.log)
     for missing in wanted:
         print("Partition not found:", missing)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except serial.SerialException as e:
+        sys.exit(f"COM port error: {e}\nIs the port used by another program, or was the phone unplugged?")
+    except KeyboardInterrupt:
+        sys.exit("Stopped.")

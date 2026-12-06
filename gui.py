@@ -44,7 +44,7 @@ class App(tk.Tk):
         self.configure(bg=BG)
         self.q = queue.Queue()
         self.fh = None
-        self.parts = []          # (name, lun, first, count)
+        self.parts = []          # (unique name, lun, first, count)
         self.checked = set()
         self.files = {}          # partition -> file to write
         self.busy = False
@@ -331,7 +331,7 @@ class App(tk.Tk):
         def job():
             self.fh = qedl.Firehose(qedl.connect(port, loader), memory)
             print("Firehose ready, reading partition table...")
-            self.parts = self.fh.partitions()
+            self.parts = qedl.keyed(self.fh.partitions())
             print(f"Found {len(self.parts)} partitions.")
 
             def done():
@@ -343,7 +343,7 @@ class App(tk.Tk):
 
     def read_gpt(self):
         def job():
-            self.parts = self.fh.partitions()
+            self.parts = qedl.keyed(self.fh.partitions())
             print(f"Found {len(self.parts)} partitions.")
             self.ui(self.fill_table)
         self.run("Read GPT", job)
