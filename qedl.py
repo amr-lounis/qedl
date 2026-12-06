@@ -213,8 +213,11 @@ def main():
     fh = Firehose(connect(port, a.loader), a.memory)
 
     if a.cmd == "reset":
-        fh.xml('<power value="reset"/>')
-        return print("Reset sent.")
+        try:
+            fh.xml('<power value="reset"/>')
+        except serial.SerialException:
+            pass                                      # phone rebooted and the COM port vanished
+        return print("Reset sent, phone is rebooting.")
 
     parts = fh.partitions()
     if a.cmd == "gpt":
