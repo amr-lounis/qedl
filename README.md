@@ -25,7 +25,8 @@ python gui.py
 
 Dark service-tool style window (Tkinter, no extra dependencies):
 
-1. Pick the COM port (auto-selected when a 9008 device is found), storage type and loader (Auto by default).
+1. Port, Storage and Loader default to **Auto**: the 9008 port is found when you press CONNECT,
+   storage is detected (UFS, then eMMC) and the loader is picked from `Loaders`.
 2. **CONNECT** uploads the loader and loads the partition table.
 3. Click ☐ to select partitions. Double-click the *File* column to choose an image for writing.
 4. Use **Read / Write / Erase selected**, **Restore from folder**, **Read sectors** or the **Power** buttons.
@@ -51,7 +52,7 @@ Options:
 |---|---|---|
 | `--port COM4` | auto-detect | COM port of the 9008 device |
 | `--loader file.bin` | auto from `Loaders` | Firehose loader |
-| `--memory ufs\|emmc` | `ufs` | Storage type |
+| `--memory auto\|ufs\|emmc` | `auto` | Storage type (`auto` tries UFS, then eMMC) |
 | `--skip a,b` | `userdata` | Partitions skipped by `readall` and `restore` |
 
 ## Examples

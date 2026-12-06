@@ -152,13 +152,18 @@ class Compare:
 
 class Firehose:
     def __init__(self, p, memory):
-        self.p, self.memory = p, memory
-        self.sector = 4096 if memory == "ufs" else 512
-        rsp = self.xml(f'<configure MemoryName="{memory}" Verbose="0" AlwaysValidate="0" '
-                       'MaxDigestTableSizeInBytes="2048" MaxPayloadSizeToTargetInBytes="1048576" '
-                       'ZLPAwareHost="1" SkipStorageInit="0" SkipWrite="0"/>')
-        if 'value="ACK"' not in rsp:
+        self.p = p
+        for memory in (["ufs", "emmc"] if memory == "auto" else [memory]):
+            rsp = self.xml(f'<configure MemoryName="{memory}" Verbose="0" AlwaysValidate="0" '
+                           'MaxDigestTableSizeInBytes="2048" MaxPayloadSizeToTargetInBytes="1048576" '
+                           'ZLPAwareHost="1" SkipStorageInit="0" SkipWrite="0"/>')
+            if 'value="ACK"' in rsp:
+                break
+        else:
             sys.exit("Firehose configure failed:\n" + rsp)
+        self.memory = memory
+        self.sector = 4096 if memory == "ufs" else 512
+        print("Storage:", memory.upper())
         m = re.search(r'MaxPayloadSizeToTargetInBytes="(\d+)"', rsp)
         self.payload = int(m.group(1)) if m else 1048576
 
@@ -253,7 +258,7 @@ def main():
     ap.add_argument("args", nargs="*")
     ap.add_argument("--port")
     ap.add_argument("--loader")
-    ap.add_argument("--memory", default="ufs", choices=["ufs", "emmc"])
+    ap.add_argument("--memory", default="auto", choices=["auto", "ufs", "emmc"])
     ap.add_argument("--skip", default="userdata")
     ap.add_argument("--mode", default="reset", choices=["reset", "off", "edl"])
     a = ap.parse_args()

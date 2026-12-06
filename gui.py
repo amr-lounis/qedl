@@ -110,8 +110,8 @@ class App(tk.Tk):
         self.port.grid(row=0, column=1, sticky="ew", padx=4)
         ttk.Button(box, text="⟳", width=3, command=self.refresh_ports).grid(row=0, column=2)
         ttk.Label(box, text="Storage", style="Dim.TLabel").grid(row=1, column=0, sticky="w", pady=4)
-        self.memory = ttk.Combobox(box, values=["ufs", "emmc"], width=14, state="readonly")
-        self.memory.set("ufs")
+        self.memory = ttk.Combobox(box, values=["Auto", "ufs", "emmc"], width=14, state="readonly")
+        self.memory.set("Auto")
         self.memory.grid(row=1, column=1, sticky="ew", padx=4)
         ttk.Label(box, text="Loader", style="Dim.TLabel").grid(row=2, column=0, sticky="w")
         self.loader = tk.StringVar(value="Auto (Loaders)")
@@ -267,18 +267,21 @@ class App(tk.Tk):
         self.btn_connect.configure(text="CONNECT")
         self.set_busy(False)
 
+    @staticmethod
+    def edl_ports():
+        return [c.device for c in serial.tools.list_ports.comports() if c.vid == 0x05C6 and c.pid == 0x9008]
+
     def refresh_ports(self):
-        ports = [c.device for c in serial.tools.list_ports.comports() if c.vid == 0x05C6 and c.pid == 0x9008]
+        ports = self.edl_ports()
         others = [c.device for c in serial.tools.list_ports.comports() if c.device not in ports]
-        self.port["values"] = ports + others
-        if ports:
-            self.port.set(ports[0])
-            self.log(f"Qualcomm 9008 found on {ports[0]}", OK)
-        elif not self.port.get():
-            self.port.set("")
+        self.port["values"] = ["Auto"] + ports + others
+        if not self.port.get():
+            self.port.set("Auto")
+        self.log(f"Qualcomm 9008 found on {ports[0]}" if ports else "No 9008 device yet.", OK if ports else DIM)
 
     def pick_loader(self):
-        f = filedialog.askopenfilename(title="Firehose loader", filetypes=[("Loader", "*.bin *.elf *.mbn"), ("All", "*")])
+        f = filedialog.askopenfilename(title="Firehose loader", initialdir=os.getcwd(),
+                                       filetypes=[("Loader", "*.bin *.elf *.mbn"), ("All", "*")])
         self.loader.set(os.path.basename(f) if f else "Auto (Loaders)")
         self.loader_path = f or None
 
@@ -317,9 +320,12 @@ class App(tk.Tk):
     def connect(self):
         if self.fh:
             return self.disconnected()
-        port, memory, loader = self.port.get(), self.memory.get(), getattr(self, "loader_path", None)
+        port, memory, loader = self.port.get(), self.memory.get().lower(), getattr(self, "loader_path", None)
+        if port == "Auto":
+            port = (self.edl_ports() or [""])[0]
         if not port:
-            return messagebox.showwarning("qedl", "No COM port. Put the phone in EDL mode and press ⟳.")
+            return messagebox.showwarning("qedl", "No Qualcomm 9008 port found.\n"
+                                                  "Put the phone in EDL mode (Vol+ and Vol-, plug USB).")
 
         def job():
             self.fh = qedl.Firehose(qedl.connect(port, loader), memory)
