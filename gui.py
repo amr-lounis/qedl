@@ -310,7 +310,8 @@ class App(tk.Tk):
     def on_double(self, ev):
         row = self.tree.identify_row(ev.y)
         if row and self.tree.identify_column(ev.x) == "#6":
-            f = filedialog.askopenfilename(title=f"Image for {row}", filetypes=[("Image", "*.img *.bin *.mbn *.elf"), ("All", "*")])
+            f = filedialog.askopenfilename(title=f"Image file to write to '{row}'", initialdir=os.getcwd(),
+                                           filetypes=[("Image", "*.img *.bin *.mbn *.elf"), ("All", "*")])
             if f:
                 self.files[row] = f
                 self.checked.add(row)
@@ -401,10 +402,16 @@ class App(tk.Tk):
 
     def write_selected(self):
         sel = [p[0] for p in self.selected_parts()]
-        missing = [n for n in sel if n not in self.files]
-        if not sel or missing:
-            return messagebox.showinfo("qedl", "Select partitions and choose a file for each one\n"
-                                               "(double-click the File column).")
+        if not sel:
+            return messagebox.showinfo("qedl", "Select partitions first (click ☐).")
+        for name in sel:                          # ask for the image of every partition without one
+            if name not in self.files:
+                f = filedialog.askopenfilename(title=f"Image file to write to '{name}'", initialdir=os.getcwd(),
+                                               filetypes=[("Image", "*.img *.bin *.mbn *.elf"), ("All", "*")])
+                if not f:
+                    return self.log(f"Cancelled: no file chosen for {name}.", DIM)
+                self.files[name] = f
+        self.fill_table()
         self.write_jobs({n: self.files[n] for n in sel}, "WRITE")
 
     def erase_selected(self):
