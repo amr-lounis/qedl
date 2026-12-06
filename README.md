@@ -91,7 +91,11 @@ In the GUI: **Flash (rawprogram / patch)**, select the XML files (Ctrl+A), confi
 
 - Every `<program>` with a filename is written. Image files are looked up next to the XML file.
 - Android sparse images (e.g. `super.img`) are unpacked on the fly. Images split with `file_sector_offset` are supported.
-- `NUM_DISK_SECTORS` is read from the phone (`getstorageinfo`, or the current GPT). `<patch filename="DISK">` is then sent to the phone.
+- Like Qualcomm `fh_loader` (QFIL / MiFlash): `start_sector="NUM_DISK_SECTORS-5."` and `<patch filename="DISK">`
+  are sent to the phone as they are, and the phone computes them (the size reported by `getstorageinfo` is not trusted).
+- XML files are flashed in number order (`rawprogram0`, `1`, `2` …), patches after all writes.
+- UFS: when `xbl` is flashed to LUN 1 (or 2), the boot LUN is set to it (`setbootablestoragedrive`, as MiFlash does).
+- If a flash stops halfway, qedl says **FLASH NOT COMPLETE**: the phone will not boot until all files are flashed again.
 - **Everything is checked before the first write:** missing files, images bigger than the partition, and
   UFS (4096) / eMMC (512) sector size mismatch.
 - With a folder, only `rawprogramN.xml` / `patchN.xml` are used. `rawprogram0_BLANK_GPT.xml`, `WIPE_PARTITIONS`

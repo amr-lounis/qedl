@@ -546,7 +546,8 @@ def flash_plan(xml_files, S):
     """Check rawprogram/patch files BEFORE anything is written. Returns (writes, patches),
     writes = [(label, lun, start_sector_expr, sector_offset, sectors, data_fn)]."""
     writes, patches = [], []
-    for xf in xml_files:
+    order = lambda f: (int(m.group(1)) if (m := re.search(r"(\d+)\.xml$", f, re.I)) else 1 << 30, f)
+    for xf in sorted(xml_files, key=order):           # rawprogram0, 1, 2 ... like MiFlash
         try:
             root = ET.parse(xf).getroot()
         except (OSError, ET.ParseError) as e:
@@ -603,20 +604,44 @@ def flash_summary(writes, patches, S):
     return labels, text
 
 
+def boot_lun(fh, writes):
+    """UFS boot LUN to select after flashing xbl, like MiFlash / QFIL --setactivepartition (1 = LUN 1)."""
+    if fh.memory != "ufs":
+        return None
+    luns = {w[1] for w in writes if w[0].lower().startswith("xbl") and w[1] in (1, 2)}
+    return min(luns) if luns else None
+
+
 def flash(fh, writes, patches):
-    """Write every <program>, then send the DISK patches (the phone computes NUM_DISK_SECTORS / CRC32)."""
+    """Write every <program>, then send the DISK patches, like Qualcomm fh_loader:
+    'NUM_DISK_SECTORS-5.' and CRC32(...) are sent as they are and the PHONE computes them."""
     total, done, last = sum(w[4] for w in writes) * fh.sector or 1, 0, None
-    starts = [fh.sector_expr(w[2], w[1]) + w[3] for w in writes]   # all BEFORE writing (old GPT may be read)
-    for (label, lun, _, _, cnt, data), start in zip(writes, starts):
-        if label != last:
-            print(("\n" if last else "") + f"{label} (LUN {lun}, sector {start})")
-            last = label
-        fh.program(lun, start, cnt, data(), label, done, total)
-        done += cnt * fh.sector
-    print()
-    for x in patches:
-        if 'value="ACK"' not in fh.xml(x):
-            fh.fail("Patch refused by phone: " + x)
+    # fh_loader sends start_sector="NUM_DISK_SECTORS-5." unchanged. Only a sparse piece at such a position
+    # (never in real firmware) needs the size here, and that is looked up BEFORE anything is written.
+    starts = [(fh.sector_expr(w[2], w[1]) + w[3]) if w[3] or "NUM_DISK_SECTORS" not in w[2]
+              else w[2].strip() for w in writes]
+    lun = boot_lun(fh, writes)
+    try:
+        if lun is not None:                           # MiFlash sends this before writing
+            rsp = fh.xml(f'<setbootablestoragedrive value="{lun}"/>')
+            print(f"Boot LUN set to {lun}." if 'value="ACK"' in rsp
+                  else f"Warning: phone refused boot LUN {lun}. {fh.log}")
+        for (label, lun_, _, _, cnt, data), start in zip(writes, starts):
+            if label != last:
+                print(("\n" if last else "") + f"{label} (LUN {lun_}, sector {start})")
+                last = label
+            fh.program(lun_, start, cnt, data(), label, done, total)
+            done += cnt * fh.sector
+        print()
+        for x in patches:
+            if 'value="ACK"' not in fh.xml(x):
+                fh.fail("Patch refused by phone: " + x)
+    except (SystemExit, KeyboardInterrupt, OSError) as e:    # OSError includes serial port errors
+        note = (f"\n\nFLASH NOT COMPLETE ({done * 100 // total}% written). The phone will probably not boot now. "
+                "Fix the problem and flash ALL files again.")
+        if isinstance(e, OSError):
+            raise type(e)(f"{e}{note}") from None
+        raise SystemExit(f"{e or 'Stopped.'}{note}") from None
     print(f"Flash done: {len(dict.fromkeys(w[0] for w in writes))} partitions, {len(patches)} patches.")
 
 
