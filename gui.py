@@ -141,6 +141,7 @@ class App(tk.Tk):
                               ("Write selected", self.write_selected, "Danger.TButton"),
                               ("Erase selected", self.erase_selected, "Danger.TButton"),
                               ("Restore from folder", self.restore, "Danger.TButton"),
+                              ("Flash (rawprogram / patch)", self.flash, "Danger.TButton"),
                               ("Read sectors…", self.read_sectors, "TButton")]:
             b = ttk.Button(ops, text=text, style=st, command=cmd)
             b.pack(fill="x", pady=2)
@@ -370,7 +371,7 @@ class App(tk.Tk):
 
     def confirm(self, action, names):
         crit = [n for n in names if n in CRITICAL]
-        msg = f"{action}:\n\n" + ", ".join(names)
+        msg = f"{action}:\n\n" + ", ".join(names[:40]) + (f" … (+{len(names) - 40} more)" if len(names) > 40 else "")
         if crit:
             msg += "\n\n⚠ CRITICAL partitions (IMEI / boot chain): " + ", ".join(crit) + \
                    "\nMake sure you have a backup!"
@@ -432,6 +433,22 @@ class App(tk.Tk):
         if not jobs:
             return messagebox.showinfo("qedl", "No <partition>.img files matching this phone in that folder.")
         self.write_jobs(jobs, "RESTORE")
+
+    def flash(self):
+        files = filedialog.askopenfilenames(
+            title="Select rawprogram*.xml and patch*.xml (Ctrl+A)", initialdir=os.getcwd(),
+            filetypes=[("rawprogram / patch", "rawprogram*.xml patch*.xml"), ("XML", "*.xml")])
+        if not files:
+            return
+        try:                                      # check all files before touching the phone
+            writes, patches = qedl.flash_plan(list(files), self.fh.sector)
+        except SystemExit as e:
+            return messagebox.showerror("qedl - flash", str(e))
+        labels, summary = qedl.flash_summary(writes, patches, self.fh.sector)
+        if not self.confirm(f"FLASH ({summary})", labels):
+            return self.log("Cancelled.", DIM)
+        self.log(f"Files: {', '.join(os.path.basename(f) for f in files)}", DIM)
+        self.run("FLASH", lambda: (qedl.flash(self.fh, writes, patches), print("Done. Press Reboot.")))
 
     def read_sectors(self):
         s = simpledialog.askstring("Read sectors", "LUN  start_sector  count   (e.g.  0 0 6  = GPT of LUN 0)")

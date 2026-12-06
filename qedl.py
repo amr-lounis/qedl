@@ -7,11 +7,13 @@
   python qedl.py write <partition> <file>     write + verify a partition (asks YES)
   python qedl.py restore [dir]                write back every <name>.img from readall (asks YES)
   python qedl.py erase <partition>            erase a partition (asks YES)
+  python qedl.py flash <dir | rawprogram*.xml patch*.xml>   flash QFIL files (asks YES)
   python qedl.py reset [--mode off|edl]       reboot / power off / reboot to EDL
 Options: --port COM4  --loader file.bin  --memory auto|ufs|emmc  --skip userdata,system_a
 Partitions with the same name on several LUNs are called <name>_lun<N>.
 """
 import argparse, glob, html, io, os, re, struct, sys, time
+import xml.etree.ElementTree as ET
 import serial, serial.tools.list_ports
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -203,7 +205,7 @@ class Compare:
 class Firehose:
     def __init__(self, p, memory):
         self.p, self.payload, self.log = p, 1048576, ""
-        self.found, self.gpt = [], {}                          # filled by partitions()
+        self.found, self.gpt, self.disk, self.logs = [], {}, {}, ""   # gpt: filled by partitions()
         first_ok, rsp = None, ""
         for mem in (["ufs", "emmc"] if memory == "auto" else [memory]):
             rsp = self.configure(mem)
@@ -250,11 +252,11 @@ class Firehose:
             doc = self.p.read_xml()
             if not doc:
                 break
-            logs += re.findall(r'<log value="([^"]*)"', doc)
+            logs += [html.unescape(v) for v in re.findall(r'<log value="([^"]*)"', doc)]   # &quot; -> "
             if "<response" in doc:
-                self.log = " | ".join(logs[-5:])
+                self.log, self.logs = " | ".join(logs[-5:]), " | ".join(logs)
                 return doc
-        self.log = " | ".join(logs[-5:])
+        self.log, self.logs = " | ".join(logs[-5:]), " | ".join(logs)
         self.fail("No answer from Firehose loader (phone disconnected or loader crashed).")
 
     def read(self, lun, start, count, out, progress=False):
@@ -284,26 +286,37 @@ class Firehose:
             os.remove(path)
         return ok
 
+    def program(self, lun, start, sectors, data, name="", done=0, total=0):
+        """Write `sectors` sectors from `data` (iterator of bytes, exactly sectors*S long).
+        done/total: bytes already written / of the whole job, for the % shown."""
+        size = sectors * self.sector
+        total = total or size
+        rsp = self.xml(f'<program SECTOR_SIZE_IN_BYTES="{self.sector}" num_partition_sectors="{sectors}" '
+                       f'physical_partition_number="{lun}" start_sector="{start}" filename="{html.escape(name)}"/>')
+        if 'value="ACK"' not in rsp:
+            self.fail(f"Write refused by phone ({name or 'sector'} {start}, LUN {lun}).")
+        buf, left = bytearray(), size
+        for chunk in data:
+            buf += chunk
+            while left and len(buf) >= min(left, self.payload):
+                n = min(left, self.payload)           # full payload chunks, like QFIL
+                self.p.write(bytes(buf[:n]))
+                del buf[:n]
+                left -= n
+                print(f"{CR}  {(done + size - left) * 100 // total}%", end="", flush=True)
+        if left:
+            sys.exit(f"Image data for {name} is shorter than expected.")
+        rsp = self.response()
+        if 'value="ACK"' not in rsp:
+            self.fail(f"Write failed ({name}).")
+
     def write(self, lun, start, count, path):
         size = os.path.getsize(path)
         sectors = (size + self.sector - 1) // self.sector
         if sectors > count:
             sys.exit(f"File too big: {size} bytes, partition is {count * self.sector} bytes")
-        rsp = self.xml(f'<program SECTOR_SIZE_IN_BYTES="{self.sector}" num_partition_sectors="{sectors}" '
-                       f'physical_partition_number="{lun}" start_sector="{start}" filename="{os.path.basename(path)}"/>')
-        if 'value="ACK"' not in rsp:
-            self.fail("Write refused by phone.")
-        total = left = sectors * self.sector
-        with open(path, "rb") as f:
-            while left:
-                n = min(left, self.payload)
-                self.p.write(f.read(n).ljust(n, b"\0"))   # last chunk padded to full sector
-                left -= n
-                print(f"{CR}  {(total - left) * 100 // total}%", end="", flush=True)
+        self.program(lun, start, sectors, file_data(path, 0, size, sectors * self.sector), os.path.basename(path))
         print()
-        rsp = self.response()
-        if 'value="ACK"' not in rsp:
-            self.fail("Write failed.")
         with open(path, "rb") as f:                   # verify: read back and compare
             cmp = Compare(f)
             read_ok = self.read(lun, start, sectors, cmp)
@@ -321,11 +334,31 @@ class Firehose:
         buf = io.BytesIO()
         return buf.getvalue() if self.read(lun, start, count, buf) else None
 
+    def disk_sectors(self, lun):
+        """NUM_DISK_SECTORS of a LUN: from getstorageinfo, else from the backup GPT location."""
+        if lun not in self.disk:
+            self.xml(f'<getstorageinfo physical_partition_number="{lun}"/>')
+            m = re.search(r'total_blocks\W*(\d+)|Total Logical Blocks\W*(0x[0-9a-fA-F]+)', self.logs)
+            n = (int(m.group(1)) if m.group(1) else int(m.group(2), 16)) if m else 0
+            if not n:
+                hdr = self.read_bytes(lun, 1, 1) or b""
+                n = struct.unpack("<Q", hdr[32:40])[0] + 1 if hdr[:8] == b"EFI PART" else 0
+            if not n:
+                self.fail(f"Cannot get the size of LUN {lun} (needed for NUM_DISK_SECTORS).")
+            self.disk[lun] = n
+        return self.disk[lun]
+
+    def sector_expr(self, expr, lun):
+        """start_sector from rawprogram XML: a number or e.g. 'NUM_DISK_SECTORS-5.'"""
+        if "NUM_DISK_SECTORS" in expr:
+            expr = expr.replace("NUM_DISK_SECTORS", str(self.disk_sectors(lun)))
+        return int(eval(check_expr(expr)))                 # only digits and + - * / ( )
+
     def lun_count(self):
         if self.memory != "ufs":
             return 1
         rsp = self.xml('<getstorageinfo physical_partition_number="0"/>')
-        m = re.search(r'num_physical\W*(\d+)', self.log + rsp)
+        m = re.search(r'num_physical\W*(\d+)', self.logs + rsp)
         return int(m.group(1)) if m and 0 < int(m.group(1)) <= 8 else 8
 
     def partitions(self):
@@ -436,9 +469,160 @@ def flash_xml(fh, outdir):
         print("Flash files (QFIL):", ", ".join(saved))
 
 
+# ------------------------------------------------- Flash rawprogram / patch XML
+SPARSE = struct.pack("<I", 0xED26FF3A)                         # Android sparse image magic
+
+
+def check_expr(expr):
+    """Sector values may only hold digits and + - * / ( ) ('.' marks decimal in Qualcomm XML)."""
+    e = expr.replace(".", "").strip()
+    if not re.fullmatch(r"[\d\s+\-*/()]+", e):
+        sys.exit(f"Bad sector value in XML: {expr}")
+    return e
+
+
+def file_data(path, offset, length, total):
+    """`length` bytes of a file from `offset`, padded with zeros up to `total` bytes."""
+    with open(path, "rb") as f:
+        f.seek(offset)
+        while length > 0:
+            chunk = f.read(min(length, 1 << 20))
+            if not chunk:
+                break
+            length -= len(chunk)
+            total -= len(chunk)
+            yield chunk
+    yield bytes(total)
+
+
+def fill_data(pattern, total):
+    block = pattern * (1 << 18)                                # 1 MiB
+    while total > 0:
+        yield block[:total]
+        total -= len(block)
+
+
+def sparse_ops(path, S):
+    """Android sparse image -> ([(sector_offset, sectors, data_fn)], unpacked size). DONT_CARE is skipped."""
+    ops, pos, fsize = [], 0, os.path.getsize(path)
+    with open(path, "rb") as f:
+        _, _, _, fhdr, chdr, blk, blocks, chunks = struct.unpack("<IHHHHIII", f.read(24))
+        if blk % S:
+            sys.exit(f"{path}: sparse block size {blk} does not match sector size {S}.")
+        f.seek(fhdr)
+        for _ in range(chunks):
+            hdr = f.read(12)
+            if len(hdr) < 12:
+                sys.exit(f"{path}: sparse image is truncated.")
+            ctype, _, nblk, size = struct.unpack("<HHII", hdr)
+            at, n = f.tell() - 12 + chdr, nblk * blk                 # data offset, unpacked bytes
+            if ctype == 0xCAC1:                                    # RAW
+                if at + n > fsize:
+                    sys.exit(f"{path}: sparse image is truncated.")
+                ops.append((pos * blk // S, n // S, lambda o=at, n=n: file_data(path, o, n, n)))
+            elif ctype == 0xCAC2:                                  # FILL
+                f.seek(at)
+                ops.append((pos * blk // S, n // S, lambda p=f.read(4), n=n: fill_data(p, n)))
+            elif ctype not in (0xCAC3, 0xCAC4):                    # DONT_CARE, CRC32
+                sys.exit(f"{path}: bad sparse chunk type 0x{ctype:x}.")
+            f.seek(at - chdr + size)
+            pos += nblk
+    return ops, blocks * blk
+
+
+def flash_files(args):
+    """Folders -> their rawprogramN.xml / patchN.xml. Wildcards are expanded here (cmd.exe does not)."""
+    files = []
+    for x in args or ["."]:
+        if os.path.isdir(x):
+            files += sorted(f for f in glob.glob(os.path.join(x, "*.xml"))
+                            if re.fullmatch(r"(rawprogram|patch)\d+\.xml", os.path.basename(f), re.I))
+        else:
+            files += sorted(glob.glob(x)) or [x]
+    return files
+
+
+def flash_plan(xml_files, S):
+    """Check rawprogram/patch files BEFORE anything is written. Returns (writes, patches),
+    writes = [(label, lun, start_sector_expr, sector_offset, sectors, data_fn)]."""
+    writes, patches = [], []
+    for xf in xml_files:
+        try:
+            root = ET.parse(xf).getroot()
+        except (OSError, ET.ParseError) as e:
+            sys.exit(f"Cannot read {xf}: {e}")
+        folder = os.path.dirname(os.path.abspath(xf))
+        pieces = {e.get("filename") for e in root                # files written in several pieces
+                  if e.tag == "program" and int(check_expr(e.get("file_sector_offset") or "0"))}
+        for e in root:
+            if e.tag not in ("program", "patch"):
+                continue
+            if int(e.get("SECTOR_SIZE_IN_BYTES", S)) != S:
+                sys.exit(f"{os.path.basename(xf)} is for {e.get('SECTOR_SIZE_IN_BYTES')}-byte sectors, this phone "
+                         f"uses {S} ({'UFS' if S == 4096 else 'eMMC'}). These files are not for this phone.")
+            start = e.get("start_sector", "0")
+            check_expr(start.replace("NUM_DISK_SECTORS", "1"))
+            fname, label = e.get("filename", ""), e.get("label", "")
+            if e.tag == "patch":
+                if fname.upper() == "DISK":                    # patches for files are not for the phone
+                    patches.append(ET.tostring(e, encoding="unicode").strip())
+                continue
+            if not fname:
+                continue                                       # filename="" means: leave this one alone
+            path = os.path.join(folder, fname)
+            if not os.path.isfile(path):
+                sys.exit(f"File not found for '{label}': {path}")
+            lun = int(e.get("physical_partition_number", "0"))
+            num = int(check_expr(e.get("num_partition_sectors") or "0"))
+            off = int(check_expr(e.get("file_sector_offset") or "0")) * S
+            size = os.path.getsize(path) - off
+            with open(path, "rb") as f:
+                f.seek(off)
+                sparse = off == 0 and f.read(4) == SPARSE
+            if sparse:
+                ops, full = sparse_ops(path, S)
+            else:
+                length = min(size, num * S) if num and fname in pieces else size
+                if length < 0:
+                    sys.exit(f"file_sector_offset is past the end of {path}")
+                ops, full = [(0, (length + S - 1) // S,
+                              lambda p=path, o=off, n=length: file_data(p, o, n, (n + S - 1) // S * S))], length
+            if num and full > num * S:
+                sys.exit(f"Image for '{label}' is bigger than the partition: {path}")
+            writes += [(label or fname, lun, start, sec, cnt, fn) for sec, cnt, fn in ops if cnt]
+    if not writes and not patches:
+        sys.exit("Nothing to flash: no <program> with a filename and no DISK <patch> in the selected files.")
+    return writes, patches
+
+
+def flash_summary(writes, patches, S):
+    labels = list(dict.fromkeys(w[0] for w in writes))
+    text = f"{len(labels)} partitions, {sum(w[4] for w in writes) * S / 1048576:.1f} MiB, {len(patches)} patches"
+    if {"PrimaryGPT", "BackupGPT"} & set(labels):
+        text += ". The partition table (GPT) will be replaced"
+    return labels, text
+
+
+def flash(fh, writes, patches):
+    """Write every <program>, then send the DISK patches (the phone computes NUM_DISK_SECTORS / CRC32)."""
+    total, done, last = sum(w[4] for w in writes) * fh.sector or 1, 0, None
+    starts = [fh.sector_expr(w[2], w[1]) + w[3] for w in writes]   # all BEFORE writing (old GPT may be read)
+    for (label, lun, _, _, cnt, data), start in zip(writes, starts):
+        if label != last:
+            print(("\n" if last else "") + f"{label} (LUN {lun}, sector {start})")
+            last = label
+        fh.program(lun, start, cnt, data(), label, done, total)
+        done += cnt * fh.sector
+    print()
+    for x in patches:
+        if 'value="ACK"' not in fh.xml(x):
+            fh.fail("Patch refused by phone: " + x)
+    print(f"Flash done: {len(dict.fromkeys(w[0] for w in writes))} partitions, {len(patches)} patches.")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["gpt", "read", "readall", "readsec", "write", "restore", "erase", "reset"])
+    ap.add_argument("cmd", choices=["gpt", "read", "readall", "readsec", "write", "restore", "erase", "flash", "reset"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--port")
     ap.add_argument("--loader")
@@ -470,6 +654,15 @@ def main():
         with open(a.args[3], "wb") as f:
             ok = fh.read(lun, start, count, f, progress=True)
         return print(f"{CR}  saved {a.args[3]}" if ok else "Read refused by phone. " + fh.log)
+
+    if a.cmd == "flash":                              # works even when the phone's GPT is broken
+        writes, patches = flash_plan(flash_files(a.args), fh.sector)
+        labels, summary = flash_summary(writes, patches, fh.sector)
+        print("FLASH: " + ", ".join(labels) + f"\n{summary}.")
+        if input("Type YES to continue: ") != "YES":
+            sys.exit("Cancelled.")
+        flash(fh, writes, patches)
+        return print("Reboot with: python qedl.py reset")
 
     parts = keyed(fh.partitions())                    # unique names (duplicates get _lunN)
     table = {name: (lun, first, count) for name, lun, first, count in parts}

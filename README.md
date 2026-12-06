@@ -29,7 +29,8 @@ Dark service-tool style window (Tkinter, no extra dependencies):
    storage is detected (UFS, then eMMC) and the loader is picked from `Loaders`.
 2. **CONNECT** uploads the loader and loads the partition table.
 3. Click ☐ to select partitions. Double-click the *File* column to choose an image for writing.
-4. Use **Read / Write / Erase selected**, **Restore from folder**, **Read sectors** or the **Power** buttons.
+4. Use **Read / Write / Erase selected**, **Restore from folder**, **Flash (rawprogram / patch)**,
+   **Read sectors** or the **Power** buttons.
 
 Critical partitions (IMEI, boot chain) are shown in orange. Write and erase ask twice (Yes + type `YES`).
 
@@ -43,6 +44,7 @@ python qedl.py readsec <lun> <start> <count> <file> read raw sectors (e.g. GPT: 
 python qedl.py write <partition> <file>             write and verify a partition
 python qedl.py restore [dir]                        write back every <name>.img from readall
 python qedl.py erase <partition>                    erase a partition
+python qedl.py flash <dir | rawprogram*.xml patch*.xml>  flash QFIL files
 python qedl.py reset [--mode off|edl]               reboot, power off or reboot to EDL
 ```
 
@@ -77,6 +79,23 @@ python qedl.py restore backup --skip userdata,system_a,system_b
 
 The files are made from the phone's own GPT, so they work with QFIL, `fh_loader`, edl-ng or bkerler/edl.
 Partitions that were skipped or not read (e.g. `userdata`) are listed with `filename=""`, so flash tools leave them alone.
+
+## Flash (rawprogram / patch)
+
+```
+python qedl.py flash backup                                   rawprogramN.xml + patchN.xml of a folder
+python qedl.py flash fw\rawprogram0.xml fw\rawprogram1.xml fw\patch0.xml fw\patch1.xml
+```
+
+In the GUI: **Flash (rawprogram / patch)**, select the XML files (Ctrl+A), confirm.
+
+- Every `<program>` with a filename is written. Image files are looked up next to the XML file.
+- Android sparse images (e.g. `super.img`) are unpacked on the fly. Images split with `file_sector_offset` are supported.
+- `NUM_DISK_SECTORS` is read from the phone (`getstorageinfo`, or the current GPT). `<patch filename="DISK">` is then sent to the phone.
+- **Everything is checked before the first write:** missing files, images bigger than the partition, and
+  UFS (4096) / eMMC (512) sector size mismatch.
+- With a folder, only `rawprogramN.xml` / `patchN.xml` are used. `rawprogram0_BLANK_GPT.xml`, `WIPE_PARTITIONS`
+  and `unsparse` files are only used when you select them yourself.
 
 ## Compatibility
 
