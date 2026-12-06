@@ -87,7 +87,11 @@ python qedl.py flash backup                                   rawprogramN.xml + 
 python qedl.py flash fw\rawprogram0.xml fw\rawprogram1.xml fw\patch0.xml fw\patch1.xml
 ```
 
-In the GUI: **Flash (rawprogram / patch)**, select the XML files (Ctrl+A), confirm.
+In the GUI: **Flash (rawprogram / patch)**, choose the firmware (or backup) folder, confirm.
+qedl finds `rawprogramN.xml` / `patchN.xml` itself, in the folder or up to two subfolder levels down
+(e.g. the downloaded firmware folder → `...\images`, or a backup → `lun0`, `lun4`). If a folder holds two
+firmwares, it asks for the right subfolder; if it finds none, it offers to select the XML files by hand.
+On the command line a folder works the same way: `python qedl.py flash D:\firmware\lime_...`.
 
 - Every `<program>` with a filename is written. Image files are looked up next to the XML file.
 - Android sparse images (e.g. `super.img`) are unpacked on the fly. Images split with `file_sector_offset` are supported.

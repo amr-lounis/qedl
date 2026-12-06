@@ -435,11 +435,27 @@ class App(tk.Tk):
         self.write_jobs(jobs, "RESTORE")
 
     def flash(self):
-        files = filedialog.askopenfilenames(
-            title="Select rawprogram*.xml and patch*.xml (Ctrl+A)", initialdir=os.getcwd(),
-            filetypes=[("rawprogram / patch", "rawprogram*.xml patch*.xml"), ("XML", "*.xml")])
-        if not files:
+        folder = filedialog.askdirectory(title="Firmware or backup folder (rawprogramN.xml / patchN.xml)",
+                                         initialdir=getattr(self, "flash_dir", None) or os.getcwd())
+        if not folder:
             return
+        self.flash_dir = folder
+        try:                                      # rawprogram/patch in the folder or e.g. its "images" subfolder
+            files = qedl.find_flash_xml(folder)
+        except SystemExit as e:
+            return messagebox.showerror("qedl - flash", str(e))
+        if not files:
+            if not messagebox.askyesno("qedl - flash", "No rawprogramN.xml / patchN.xml in this folder or its "
+                                       "subfolders.\n\nChoose the XML files yourself?"):
+                return
+            files = filedialog.askopenfilenames(
+                title="Select rawprogram*.xml and patch*.xml (Ctrl+A)", initialdir=folder,
+                filetypes=[("rawprogram / patch", "rawprogram*.xml patch*.xml"), ("XML", "*.xml")])
+            if not files:
+                return
+        self.log(f"Found in {folder}:", DIM)
+        for f in files:
+            self.log(f"  {os.path.relpath(f, folder)}", DIM)
         try:                                      # check all files before touching the phone
             writes, patches = qedl.flash_plan(list(files), self.fh.sector)
         except SystemExit as e:
@@ -447,7 +463,6 @@ class App(tk.Tk):
         labels, summary = qedl.flash_summary(writes, patches, self.fh.sector)
         if not self.confirm(f"FLASH ({summary})", labels):
             return self.log("Cancelled.", DIM)
-        self.log(f"Files: {', '.join(os.path.basename(f) for f in files)}", DIM)
         self.run("FLASH", lambda: (qedl.flash(self.fh, writes, patches), print("Done. Press Reboot.")))
 
     def read_sectors(self):

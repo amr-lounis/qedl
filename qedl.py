@@ -530,13 +530,36 @@ def sparse_ops(path, S):
     return ops, blocks * blk
 
 
+def find_flash_xml(folder, depth=2):
+    """rawprogramN.xml / patchN.xml in a folder or its subfolders (e.g. firmware\\images, backup\\lun0).
+    The first folder level that has any is used. Two files with the same name = two firmwares: error."""
+    folder = os.path.abspath(folder)
+    for level in range(depth + 1):
+        found = []
+        for root, dirs, names in os.walk(folder):
+            rel = os.path.relpath(root, folder)
+            if (0 if rel == "." else rel.count(os.sep) + 1) == level:
+                dirs[:] = []                                       # do not go deeper than this level
+                found += [os.path.join(root, n) for n in names
+                          if re.fullmatch(r"(rawprogram|patch)\d+\.xml", n, re.I)]
+        if found:
+            seen = {}
+            for f in found:
+                seen.setdefault(os.path.basename(f).lower(), []).append(f)
+            twice = [v for v in seen.values() if len(v) > 1]
+            if twice:
+                sys.exit("More than one firmware in this folder, choose the right subfolder:\n"
+                         + "\n".join(f"  {p}" for v in twice for p in v))
+            return sorted(found, key=lambda f: (os.path.basename(f).lower().startswith("patch"), f.lower()))
+    return []
+
+
 def flash_files(args):
     """Folders -> their rawprogramN.xml / patchN.xml. Wildcards are expanded here (cmd.exe does not)."""
     files = []
     for x in args or ["."]:
         if os.path.isdir(x):
-            files += sorted(f for f in glob.glob(os.path.join(x, "*.xml"))
-                            if re.fullmatch(r"(rawprogram|patch)\d+\.xml", os.path.basename(f), re.I))
+            files += find_flash_xml(x) or sys.exit(f"No rawprogramN.xml / patchN.xml in {x} or its subfolders.")
         else:
             files += sorted(glob.glob(x)) or [x]
     return files
