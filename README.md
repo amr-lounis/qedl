@@ -17,7 +17,22 @@ Tested on a OnePlus 6T (SDM845, UFS).
 
 Power off the phone, hold **Vol+ and Vol-**, then plug in the USB cable. The screen stays black.
 
-## Usage
+## GUI
+
+```
+python gui.py
+```
+
+Dark service-tool style window (Tkinter, no extra dependencies):
+
+1. Pick the COM port (auto-selected when a 9008 device is found), storage type and loader (Auto by default).
+2. **CONNECT** uploads the loader and loads the partition table.
+3. Click ☐ to select partitions. Double-click the *File* column to choose an image for writing.
+4. Use **Read / Write / Erase selected**, **Restore from folder**, **Read sectors** or the **Power** buttons.
+
+Critical partitions (IMEI, boot chain) are shown in orange. Write and erase ask twice (Yes + type `YES`).
+
+## Command line
 
 ```
 python qedl.py gpt                                  list partitions
@@ -61,6 +76,7 @@ python qedl.py restore backup --skip userdata,system_a,system_b
 | File | Purpose |
 |---|---|
 | `qedl.py` | The tool (single file) |
+| `gui.py` | Graphical interface for `qedl.py` |
 | `test_write.py` | Safe write test |
 | `requirements.txt` | Python dependencies (`pyserial`) |
 | `Loaders/` | Firehose loader database (not in git) |
