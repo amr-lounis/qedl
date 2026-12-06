@@ -3,8 +3,11 @@
   python qedl.py gpt                          list partitions
   python qedl.py read <partition> [file]      read one partition
   python qedl.py readall [dir]                read all partitions (skips userdata)
-  python qedl.py write <partition> <file>     write a file to a partition (asks YES)
-  python qedl.py reset                        reboot the phone
+  python qedl.py readsec <lun> <start> <count> <file>   read raw sectors (e.g. GPT: 0 0 6)
+  python qedl.py write <partition> <file>     write + verify a partition (asks YES)
+  python qedl.py restore [dir]                write back every <name>.img from readall (asks YES)
+  python qedl.py erase <partition>            erase a partition (asks YES)
+  python qedl.py reset [--mode off|edl]       reboot / power off / reboot to EDL
 Options: --port COM4  --loader file.bin  --memory ufs|emmc  --skip userdata,system_a
 """
 import argparse, glob, io, os, re, struct, sys, time
@@ -137,6 +140,16 @@ def connect(port, loader):
 
 
 # ---------------------------------------------------------------- Firehose
+class Compare:
+    """File-like sink that checks incoming data against a file (padded with zeros)."""
+
+    def __init__(self, f):
+        self.f, self.ok = f, True
+
+    def write(self, chunk):
+        self.ok &= self.f.read(len(chunk)).ljust(len(chunk), b"\0") == chunk
+
+
 class Firehose:
     def __init__(self, p, memory):
         self.p, self.memory = p, memory
@@ -197,7 +210,20 @@ class Firehose:
                 print(f"{CR}  {(total - left) * 100 // total}%", end="", flush=True)
         print()
         rsp = self.response()
-        return 'value="ACK"' in rsp or sys.exit("Write failed:\n" + rsp)
+        if 'value="ACK"' not in rsp:
+            sys.exit("Write failed:\n" + rsp)
+        with open(path, "rb") as f:                   # verify: read back and compare
+            cmp = Compare(f)
+            self.read(lun, start, sectors, cmp)
+        if not cmp.ok:
+            sys.exit("VERIFY FAILED: data on phone differs from " + path)
+        print("  verified OK")
+
+    def erase(self, lun, start, count):
+        rsp = self.xml(f'<erase SECTOR_SIZE_IN_BYTES="{self.sector}" num_partition_sectors="{count}" '
+                       f'physical_partition_number="{lun}" start_sector="{start}"/>')
+        if 'value="ACK"' not in rsp:
+            sys.exit("Erase failed:\n" + rsp)
 
     def read_bytes(self, lun, start, count):
         buf = io.BytesIO()
@@ -223,12 +249,13 @@ class Firehose:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["gpt", "read", "readall", "write", "reset"])
+    ap.add_argument("cmd", choices=["gpt", "read", "readall", "readsec", "write", "restore", "erase", "reset"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--port")
     ap.add_argument("--loader")
     ap.add_argument("--memory", default="ufs", choices=["ufs", "emmc"])
     ap.add_argument("--skip", default="userdata")
+    ap.add_argument("--mode", default="reset", choices=["reset", "off", "edl"])
     a = ap.parse_args()
 
     port = a.port or next((c.device for c in serial.tools.list_ports.comports()
@@ -240,29 +267,55 @@ def main():
 
     if a.cmd == "reset":
         try:
-            fh.xml('<power value="reset"/>')
+            rsp = fh.xml(f'<power value="{a.mode}"/>')
+            if 'value="ACK"' not in rsp:
+                sys.exit(f"Phone refused power mode '{a.mode}':\n" + rsp)
         except serial.SerialException:
             pass                                      # phone rebooted and the COM port vanished
-        return print("Reset sent, phone is rebooting.")
+        return print(f"Power '{a.mode}' sent.")
+
+    if a.cmd == "readsec":
+        if len(a.args) != 4:
+            sys.exit("Usage: qedl.py readsec <lun> <start_sector> <count> <file>")
+        lun, start, count = map(int, a.args[:3])
+        with open(a.args[3], "wb") as f:
+            ok = fh.read(lun, start, count, f, progress=True)
+        return print(f"{CR}  saved {a.args[3]}" if ok else "Read refused by phone.")
 
     parts = fh.partitions()
+    table = {name: (lun, first, count) for name, lun, first, count in parts}
     if a.cmd == "gpt":
         for name, lun, first, count in parts:
             print(f"LUN {lun}  {name:20s} start {first:>9}  {count * fh.sector / 1048576:10.2f} MiB")
         return
 
-    if a.cmd == "write":
-        if len(a.args) != 2 or not os.path.isfile(a.args[1]):
-            sys.exit("Usage: qedl.py write <partition> <file>")
-        name, path = a.args
-        found = [p for p in parts if p[0] == name]
-        if not found:
-            sys.exit("Partition not found: " + name)
-        _, lun, first, count = found[0]
-        if input(f"Overwrite {name} (LUN {lun}) with {path}? Type YES: ") != "YES":
+    if a.cmd in ("write", "erase", "restore"):
+        if a.cmd == "write":
+            if len(a.args) != 2 or not os.path.isfile(a.args[1]):
+                sys.exit("Usage: qedl.py write <partition> <file>")
+            jobs = {a.args[0]: a.args[1]}
+        elif a.cmd == "erase":
+            if len(a.args) != 1:
+                sys.exit("Usage: qedl.py erase <partition>")
+            jobs = {a.args[0]: None}
+        else:
+            folder = a.args[0] if a.args else "dump"
+            skip = set(a.skip.split(","))
+            jobs = {f[:-4]: os.path.join(folder, f) for f in sorted(os.listdir(folder))
+                    if f.endswith(".img") and f[:-4] not in skip}
+        for name, path in jobs.items():               # check everything BEFORE touching the phone
+            if name not in table:
+                sys.exit("Partition not found: " + name)
+            if path and os.path.getsize(path) > table[name][2] * fh.sector:
+                sys.exit(f"File too big for {name}: {path}")
+        print(f"{a.cmd.upper()}: " + ", ".join(jobs))
+        if input("Type YES to continue: ") != "YES":
             sys.exit("Cancelled.")
-        fh.write(lun, first, count, path)
-        return print(f"{name} written.")
+        for name, path in jobs.items():
+            lun, first, count = table[name]
+            print(f"{name} (LUN {lun})")
+            fh.erase(lun, first, count) if path is None else fh.write(lun, first, count, path)
+        return print("Done.")
 
     if a.cmd == "read":
         if not a.args:

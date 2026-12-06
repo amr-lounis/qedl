@@ -1,0 +1,66 @@
+# qedl
+
+Minimal Qualcomm EDL tool for Windows. It talks to the phone through the **COM port**
+(Qualcomm HS-USB QDLoader 9008 driver), so you don't need Zadig or WinUSB.
+
+Tested on a OnePlus 6T (SDM845, UFS).
+
+## Requirements
+
+- Windows with the Qualcomm USB serial driver (the phone shows up as `Qualcomm HS-USB QDLoader 9008 (COMx)`)
+- Python 3.10+
+- `pip install -r requirements.txt`
+- A `Loaders` folder next to `qedl.py`, used to pick the loader automatically by HWID and PK hash.
+  Without it, pass `--loader file.bin`.
+
+## Enter EDL mode
+
+Power off the phone, hold **Vol+ and Vol-**, then plug in the USB cable. The screen stays black.
+
+## Usage
+
+```
+python qedl.py gpt                                  list partitions
+python qedl.py read <partition> [file]              read one partition
+python qedl.py readall [dir]                        read all partitions (skips userdata)
+python qedl.py readsec <lun> <start> <count> <file> read raw sectors (e.g. GPT: 0 0 6)
+python qedl.py write <partition> <file>             write and verify a partition
+python qedl.py restore [dir]                        write back every <name>.img from readall
+python qedl.py erase <partition>                    erase a partition
+python qedl.py reset [--mode off|edl]               reboot, power off or reboot to EDL
+```
+
+Options:
+
+| Option | Default | Description |
+|---|---|---|
+| `--port COM4` | auto-detect | COM port of the 9008 device |
+| `--loader file.bin` | auto from `Loaders` | Firehose loader |
+| `--memory ufs\|emmc` | `ufs` | Storage type |
+| `--skip a,b` | `userdata` | Partitions skipped by `readall` and `restore` |
+
+## Examples
+
+```
+python qedl.py readall backup
+python qedl.py read persist persist.img
+python qedl.py write boot_a boot_a.img
+python qedl.py restore backup --skip userdata,system_a,system_b
+```
+
+## Safety
+
+- `write`, `restore` and `erase` check all files and partitions first, then ask you to type `YES`.
+- Every write is read back and compared with the file.
+- **Back up before writing**, especially `modemst1`, `modemst2`, `fsg`, `persist` (IMEI and calibration)
+  and the boot chain (`xbl`, `abl`, `tz`). These are unique to your phone.
+- `test_write.py` is a safe write test: it writes the same data back to `fsc` and compares it.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `qedl.py` | The tool (single file) |
+| `test_write.py` | Safe write test |
+| `requirements.txt` | Python dependencies (`pyserial`) |
+| `Loaders/` | Firehose loader database (not in git) |
