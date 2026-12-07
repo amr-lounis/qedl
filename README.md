@@ -10,8 +10,14 @@ Tested on a OnePlus 6T (SDM845, UFS).
 - Windows with the Qualcomm USB serial driver (the phone shows up as `Qualcomm HS-USB QDLoader 9008 (COMx)`)
 - Python 3.10+
 - `pip install -r requirements.txt`
-- A `Loaders` folder next to `qedl.py`, used to pick the loader automatically by HWID and PK hash.
-  Without it, pass `--loader file.bin`.
+- The `Loaders` folder next to `qedl.py`, used to pick the loader automatically by HWID and PK hash.
+  It is the git submodule [bkerler/Loaders](https://github.com/bkerler/Loaders). Get it with the code:
+
+  ```
+  git clone --recurse-submodules <this repo url>
+  ```
+
+  or, in a clone made without it: `git submodule update --init`. Without it, pass `--loader file.bin`.
 
 ## Enter EDL mode
 
@@ -129,4 +135,5 @@ On the command line a folder works the same way: `python qedl.py flash D:\firmwa
 | `gui.py` | Graphical interface for `qedl.py` |
 | `test_write.py` | Safe write test |
 | `requirements.txt` | Python dependencies (`pyserial`) |
-| `Loaders/` | Firehose loader database (not in git) |
+| `run.bat` | Starts `gui.py` without a console window |
+| `Loaders/` | Firehose loader database: submodule [bkerler/Loaders](https://github.com/bkerler/Loaders) |

@@ -9,5 +9,5 @@ __pycache__/
 # Logs
 *.log
 
-# Loader database (319 MB) - uncomment to keep it out of git
-Loaders/
+# Windows shortcuts
+*.lnk
